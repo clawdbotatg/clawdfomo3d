@@ -4,13 +4,17 @@ pragma solidity ^0.8.20;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 /**
  * @title ClawdFomo3D
  * @notice King-of-the-hill game with $CLAWD. Last buyer wins when timer expires.
  *         Burns $CLAWD on every buy and at round end for deflationary pressure.
+ * @dev Improvements by Clawdia (clawdia.base.eth):
+ *      - Added Pausable for emergency stops
+ *      - Added TimerExtended event for frontend UX
  */
-contract ClawdFomo3D is ReentrancyGuard {
+contract ClawdFomo3D is ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
     // ============ Constants ============
@@ -70,6 +74,8 @@ contract ClawdFomo3D is ReentrancyGuard {
     event RoundEnded(uint256 indexed round, address indexed winner, uint256 payout, uint256 burned);
     event DividendsClaimed(uint256 indexed round, address indexed player, uint256 amount);
     event RoundStarted(uint256 indexed round, uint256 endTime);
+    /// @notice Emitted when timer is extended, with flag indicating if anti-snipe was triggered
+    event TimerExtended(uint256 indexed round, uint256 newEndTime, bool antiSnipe);
 
     // ============ Constructor ============
     constructor(address _clawd, uint256 _timerDuration, address _dev) {
@@ -82,13 +88,27 @@ contract ClawdFomo3D is ReentrancyGuard {
         emit RoundStarted(1, roundEnd);
     }
 
+    // ============ Admin ============
+
+    /// @notice Pause the contract in case of emergency. Only dev can call.
+    function pause() external {
+        require(msg.sender == dev, "Only dev");
+        _pause();
+    }
+
+    /// @notice Unpause the contract. Only dev can call.
+    function unpause() external {
+        require(msg.sender == dev, "Only dev");
+        _unpause();
+    }
+
     // ============ Core ============
 
     /**
      * @notice Buy keys with $CLAWD. Requires prior approval.
      * @param numKeys Number of keys to buy (1+)
      */
-    function buyKeys(uint256 numKeys) external nonReentrant {
+    function buyKeys(uint256 numKeys) external nonReentrant whenNotPaused {
         require(numKeys > 0, "Buy at least 1 key");
         require(block.timestamp < roundEnd, "Round ended, call endRound()");
 
@@ -119,12 +139,15 @@ contract ClawdFomo3D is ReentrancyGuard {
 
         // Anti-snipe: if within last 2 min, only extend by 2 min
         uint256 timeLeft = roundEnd - block.timestamp;
-        if (timeLeft < ANTI_SNIPE_THRESHOLD) {
+        bool antiSnipe = timeLeft < ANTI_SNIPE_THRESHOLD;
+        
+        if (antiSnipe) {
             roundEnd = block.timestamp + ANTI_SNIPE_EXTENSION;
         } else {
             roundEnd = block.timestamp + timerDuration;
         }
-
+        
+        emit TimerExtended(currentRound, roundEnd, antiSnipe);
         emit KeysPurchased(currentRound, msg.sender, numKeys, cost, burnAmount);
     }
 
